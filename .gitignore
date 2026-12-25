@@ -125,3 +125,9 @@ early_exit_probe/outputs/**/checkpoint-*/*
 !early_exit_probe/outputs/**/checkpoint-*/eval_results.json
 !early_exit_probe/outputs/**/checkpoint-*/eval_mmeb_results.json
 !early_exit_probe/outputs/**/checkpoint-*/thresholds.json
+
+# Goldilocks reruns: outputs live on the private HF repo; never commit them or token files
+early_exit_probe/outputs/reruns/
+early_exit_probe/outputs/smoke/
+.env
+*.env

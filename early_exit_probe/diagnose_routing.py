@@ -10,7 +10,9 @@ another GPU pass. Nothing here writes to eval_results.json / eval_mmeb_results.j
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -124,7 +126,28 @@ def main():
     # Every-layer checkpoints are calibrated offline (routing_baselines.py) from these rows.
     thresholds = json.load(open(thr_path))["thresholds"] if thr_path.exists() else None
     rows_path, out_path = ckpt / args.rows_file, ckpt / Path(args.rows_file).with_suffix(".json").name.replace("_rows", "")
-    all_rows = torch.load(rows_path, weights_only=True) if rows_path.exists() else {}
+
+    # Every-layer runs record their image size; evaluating at another one silently changes results.
+    manifest = ckpt.parent / "pool_manifest.json"
+    if manifest.exists():
+        trained = json.load(open(manifest)).get("image_size")
+        if trained is not None and os.environ.get("EARLY_EXIT_IMAGE_SIZE") != str(trained):
+            raise SystemExit(f"trained with EARLY_EXIT_IMAGE_SIZE={trained}, but it is "
+                             f"{os.environ.get('EARLY_EXIT_IMAGE_SIZE')!r} here; export the same value")
+    # The per-row cache is only reused for the same weights, row limit and image size.
+    meta = {"probe_sha256": hashlib.sha256((ckpt / "probe.pt").read_bytes()).hexdigest(),
+            "adapter_sha256": hashlib.sha256((ckpt / "lora_adapter" / "adapter_model.safetensors").read_bytes()).hexdigest(),
+            "limit": args.limit, "image_size": os.environ.get("EARLY_EXIT_IMAGE_SIZE")}
+    meta_path = rows_path.with_suffix(".meta.json")
+    if rows_path.exists():
+        old = json.load(open(meta_path)) if meta_path.exists() else None
+        if old != meta:
+            raise SystemExit(f"{rows_path} was made from different weights, limit or image size "
+                             f"(or has no {meta_path.name}); delete it or pass a new --rows_file")
+        all_rows = torch.load(rows_path, weights_only=True)
+    else:
+        all_rows = {}
+        json.dump(meta, open(meta_path, "w"), indent=2)
 
     todo = [n for n in args.datasets if n not in all_rows]
     if todo:

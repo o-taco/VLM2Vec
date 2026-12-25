@@ -1,0 +1,15 @@
+# Environment for rerun_all.sh. The versions behind the original 2B summaries were never
+# recorded, so these are a known Qwen3-VL-capable set (transformers >= 4.57 has qwen3_vl;
+# the repo-root requirements.txt pins 4.46.3, which does not). Every run saves its own
+# `pip freeze` in run_info.json, so whatever actually ran is on record.
+# torch: keep the CUDA build that ships with the instance image (do not reinstall it here).
+transformers==4.57.1
+peft==0.17.1
+accelerate>=1.0
+huggingface_hub>=0.34,<1.0
+datasets>=3.0,<4.0
+safetensors
+pyarrow
+pillow
+numpy
+matplotlib
