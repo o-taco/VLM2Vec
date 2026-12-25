@@ -131,6 +131,7 @@ def extract_depth_concats(backbone, batch, choice_pos_batch, device, depths=DEPT
     batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
     out = backbone(**batch, output_hidden_states=True, return_dict=True, use_cache=False)
     hidden_states = out.hidden_states  # tuple length num_layers+1; hidden_states[d] = output of layer d
+    assert max(depths) < len(hidden_states), f"depth {max(depths)} requested from a {len(hidden_states) - 1}-layer backbone"
 
     bsz = batch["input_ids"].shape[0]
     n_choices = len(choice_pos_batch[0])

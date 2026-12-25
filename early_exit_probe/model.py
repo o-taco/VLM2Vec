@@ -26,8 +26,11 @@ from transformers import AutoProcessor, AutoConfig
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.vlm_backbone.qwen3_vl import Qwen3VLForConditionalGeneration, patch_vision_patch_embed_for_volta
 
-MODEL_ID = "Qwen/Qwen3-VL-2B-Instruct"
-DEPTH_TAPS = (8, 12, 20, 28)
+MODEL_ID = "Qwen/Qwen3-VL-2B-Instruct"  # default backbone; every-layer runs can pick another with --model
+MODELS = {"2b": "Qwen/Qwen3-VL-2B-Instruct", "8b": "Qwen/Qwen3-VL-8B-Instruct"}
+DEPTH_TAPS = (8, 12, 20, 28)  # 2B-only: the phase 1-3 4-tap probe
+# 2B dimensions. They remain the defaults so 2B checkpoints without a recorded model still load;
+# for any other backbone use model_dims(), which reads them from the model's own config.
 HIDDEN = 2048
 CONCAT_DIM = 2 * HIDDEN
 DEPTH_EMB_DIM = 32
@@ -35,19 +38,32 @@ TRUNK_HIDDEN = 512
 MAX_DEPTH = 28  # number of decoder layers; depth embedding indexed 1..MAX_DEPTH
 
 
-def load_processor():
-    return AutoProcessor.from_pretrained(MODEL_ID)
+def resolve_model(name: str) -> str:
+    """'2b' / '8b' alias or a full Hugging Face id -> full id."""
+    return MODELS.get(name.lower(), name)
 
 
-def load_backbone(lora: bool = True, lora_r: int = 64, lora_alpha: int = 128, lora_dropout: float = 0.0):
-    config = AutoConfig.from_pretrained(MODEL_ID, trust_remote_code=True)
+def model_dims(model_id: str = MODEL_ID) -> tuple[int, int]:
+    """(hidden size, number of decoder layers) of the language model, from its config."""
+    config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+    text = getattr(config, "text_config", config)
+    return text.hidden_size, text.num_hidden_layers
+
+
+def load_processor(model_id: str = MODEL_ID):
+    return AutoProcessor.from_pretrained(model_id)
+
+
+def load_backbone(lora: bool = True, lora_r: int = 64, lora_alpha: int = 128, lora_dropout: float = 0.0,
+                  model_id: str = MODEL_ID):
+    config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
     # Volta (V100, sm_70) has no FlashAttention-2 support; sdpa runs everywhere (same
     # pattern as src/model.py's QWEN3_VL branch).
     config._attn_implementation = "sdpa"
     config.vision_config._attn_implementation = "sdpa"
     config.padding_side = "left"
     model = Qwen3VLForConditionalGeneration.from_pretrained(
-        MODEL_ID, config=config, dtype=torch.bfloat16, low_cpu_mem_usage=True,
+        model_id, config=config, dtype=torch.bfloat16, low_cpu_mem_usage=True,
     )
     patch_vision_patch_embed_for_volta(model)
 
@@ -111,7 +127,7 @@ class DepthProbe(nn.Module):
         return self.agreement_head(z_pred).squeeze(-1)
 
 
-EVERY_LAYER = tuple(range(1, MAX_DEPTH + 1))
+EVERY_LAYER = tuple(range(1, MAX_DEPTH + 1))  # 2B's layers; build_probe uses max_depth instead
 
 
 class FiLMTrunkProbe(nn.Module):
@@ -176,17 +192,21 @@ class IndependentDepthProbe(nn.Module):
         return self.trunks[self._last_depth].agreement_logits_for_predicted(z, pred_idx)
 
 
-def build_probe(kind: str, depths=None, film=True, last_context=True):
+def build_probe(kind: str, depths=None, film=True, last_context=True, hidden=HIDDEN, max_depth=MAX_DEPTH):
     """'film_input' = phase 1-3 DepthProbe at taps (8, 12, 20, 28); 'film_hidden' = the
-    paper's FiLMTrunkProbe (every layer unless `depths` is given); 'independent' = one trunk
-    per depth. Returns (probe, depths)."""
+    paper's FiLMTrunkProbe (every layer 1..max_depth unless `depths` is given); 'independent'
+    = one trunk per depth. `hidden` / `max_depth` are the backbone's (model_dims); the
+    defaults are 2B's. Returns (probe, depths)."""
     if kind == "film_input":
+        assert (hidden, max_depth) == (HIDDEN, MAX_DEPTH), "the 4-tap DepthProbe exists for 2B only"
         return DepthProbe(), DEPTH_TAPS
-    depths = tuple(depths) if depths else EVERY_LAYER
+    depths = tuple(depths) if depths else tuple(range(1, max_depth + 1))
+    assert 1 <= min(depths) and max(depths) <= max_depth, f"depths {depths} outside 1..{max_depth}"
+    kw = dict(hidden=hidden, max_depth=max_depth, last_context=last_context)
     if kind == "film_hidden":
-        return FiLMTrunkProbe(film=film, last_context=last_context), depths
+        return FiLMTrunkProbe(film=film, **kw), depths
     if kind == "independent":
-        return IndependentDepthProbe(depths, last_context=last_context), depths
+        return IndependentDepthProbe(depths, **kw), depths
     raise ValueError(kind)
 
 

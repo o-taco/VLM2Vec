@@ -1,5 +1,5 @@
 """The paper's every-layer joint recipe (Secs. 3.2-3.3, 4 "Training"; Appendix A), for
-reproducing the Qwen3-VL-2B row on this box.
+reproducing the Qwen3-VL-2B row on this box (--model 8b runs the same recipe on Qwen3-VL-8B).
 
 - FiLMTrunkProbe (input LN, FiLM inside both 512-wide hidden layers) on decoder LoRA
   (q/k/v/o, rank 64, alpha 128, dropout 0.05).
@@ -35,7 +35,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from early_exit_probe.batching import collate, extract_depth_concats
 from early_exit_probe.data_aokvqa import AOKVQADataset, load_or_build_split_index
-from early_exit_probe.model import build_probe, load_backbone, load_processor
+from early_exit_probe.model import MODELS, build_probe, load_backbone, load_processor, model_dims, resolve_model
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SPLIT_INDEX_PATH = REPO_ROOT / "early_exit_probe" / "outputs" / "aokvqa_split_index.json"
@@ -118,6 +118,9 @@ def main():
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--max_rows", type=int, default=None, help="truncate the pool (smoke tests)")
     ap.add_argument("--ablation", default="none", choices=list(ABLATIONS))
+    ap.add_argument("--model", default="2b",
+                    help=f"backbone: {' / '.join(MODELS)} or a full Hugging Face id (hidden size and layer "
+                         "count are read from its config; the recipe is otherwise unchanged)")
     ap.add_argument("--output_dir", required=True)
     args = ap.parse_args()
 
@@ -127,6 +130,8 @@ def main():
     random.seed(args.seed)
     device = "cuda"
 
+    model_id = resolve_model(args.model)
+    hidden, n_layers = model_dims(model_id)
     rows, datasets, digest = build_pool(args.domains, args.pool_seed)
     if args.ablation in ANSWER_ONLY:
         rows = [r for r in rows if r[1] == "answer"]  # filtering keeps the main pool's order
@@ -136,13 +141,21 @@ def main():
     json.dump({"pool_sha256": digest, "pool_seed": args.pool_seed, "counts": counts,
                "used_rows_sha256": hashlib.sha256("\n".join(f"{d}|{r}|{s}|{i}" for d, r, s, i in rows).encode()).hexdigest(),
                "rows": [list(r) for r in rows], "args": vars(args),
+               "model_id": model_id, "hidden": hidden, "n_layers": n_layers,
                "image_size": os.environ["EARLY_EXIT_IMAGE_SIZE"]}, open(out_dir / "pool_manifest.json", "w"))
     print(f"[train] pool {len(rows)} rows sha256={digest}\n{counts}", flush=True)
 
-    processor = load_processor()
-    backbone = load_backbone(lora=True, lora_r=64, lora_alpha=128, lora_dropout=0.05).to(device).train()
-    probe_cfg = dict(ABLATIONS[args.ablation])
-    probe, depths = build_probe(probe_cfg["probe"], **{k: v for k, v in probe_cfg.items() if k != "probe"})
+    print(f"[train] backbone {model_id}: hidden {hidden}, {n_layers} decoder layers", flush=True)
+    processor = load_processor(model_id)
+    backbone = load_backbone(lora=True, lora_r=64, lora_alpha=128, lora_dropout=0.05,
+                             model_id=model_id).to(device).train()
+    # Recorded in every checkpoint's probe_config.json so evaluation rebuilds the same probe
+    # and loads the same backbone.
+    probe_cfg = {**ABLATIONS[args.ablation], "model_id": model_id, "hidden": hidden, "max_depth": n_layers}
+    probe, depths = build_probe(probe_cfg["probe"],
+                                **{k: v for k, v in probe_cfg.items() if k not in ("probe", "model_id")})
+    # The agreement target and the reported "full depth" are depths[-1]; it must be the last layer.
+    assert depths[-1] == n_layers, f"final probed depth {depths[-1]} is not {model_id}'s last layer {n_layers}"
     probe = probe.to(device).train()
     if args.ablation == "no_lora":
         for p in backbone.parameters():
@@ -156,6 +169,7 @@ def main():
     print(f"[train] trainable: LoRA {sum(p.numel() for p in lora_params):,}  "
           f"heads {sum(p.numel() for p in probe.parameters()):,}", flush=True)
 
+    torch.cuda.reset_peak_memory_stats()
     log = open(out_dir / "train_log.jsonl", "w")
     started, window = time.perf_counter(), {"answer": [], "agreement": []}
     optimizer.zero_grad(set_to_none=True)
@@ -172,16 +186,19 @@ def main():
             n_updates += 1
             if n_updates % 16 == 0 or n_updates == 1:
                 rec = {"update": n_updates, "rows": i, "elapsed_s": time.perf_counter() - started,
+                   "peak_mem_gb": torch.cuda.max_memory_allocated() / 1e9,
                        **{f"{k}_loss": sum(v) / len(v) for k, v in window.items() if v}}
                 log.write(json.dumps(rec) + "\n")
                 log.flush()
                 print(f"[train] update {n_updates} rows {i}/{len(rows)} " +
                       " ".join(f"{k}={v:.4f}" for k, v in rec.items() if k.endswith("_loss")) +
-                      f" ({rec['elapsed_s']:.0f}s)", flush=True)
+                      f" ({rec['elapsed_s']:.0f}s, peak {rec['peak_mem_gb']:.1f} GB)", flush=True)
                 window = {"answer": [], "agreement": []}
             if n_updates % 256 == 0 or i == len(rows):
                 save(backbone, probe, out_dir / f"checkpoint-{n_updates}", probe_cfg)
-    print(f"[train] done: {n_updates} updates in {time.perf_counter() - started:.0f}s", flush=True)
+    total = time.perf_counter() - started
+    print(f"[train] done: {n_updates} updates in {total:.0f}s ({total / len(rows):.2f} s/row), "
+          f"peak GPU memory {torch.cuda.max_memory_allocated() / 1e9:.1f} GB", flush=True)
 
 
 def save(backbone, probe, ckpt, probe_cfg):

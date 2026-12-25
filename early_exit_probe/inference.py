@@ -48,12 +48,26 @@ def load_checkpoint(backbone, probe, ckpt_dir):
     return backbone, probe
 
 
-def probe_for_checkpoint(ckpt_dir):
-    """(probe, depths) for a checkpoint: probe_config.json names the probe kind; checkpoints
-    without one are the phase 1-3 4-tap DepthProbe."""
+def _probe_config(ckpt_dir):
     import json
     import os
-    from .model import build_probe
     cfg_path = os.path.join(ckpt_dir, "probe_config.json")
-    cfg = json.load(open(cfg_path)) if os.path.exists(cfg_path) else {"probe": "film_input"}
+    return json.load(open(cfg_path)) if os.path.exists(cfg_path) else {"probe": "film_input"}
+
+
+def checkpoint_model_id(ckpt_dir):
+    """The backbone a checkpoint was trained on. Checkpoints from before the model was
+    recorded in probe_config.json are all Qwen3-VL-2B."""
+    from .model import MODEL_ID
+    return _probe_config(ckpt_dir).get("model_id", MODEL_ID)
+
+
+def probe_for_checkpoint(ckpt_dir):
+    """(probe, depths) for a checkpoint: probe_config.json names the probe kind and, for
+    checkpoints made since 8B support, the backbone's model_id / hidden / max_depth (older
+    ones are 2B and use build_probe's 2B defaults); checkpoints without a config are the
+    phase 1-3 4-tap DepthProbe."""
+    from .model import build_probe
+    cfg = _probe_config(ckpt_dir)
+    cfg.pop("model_id", None)
     return build_probe(cfg.pop("probe"), **cfg)

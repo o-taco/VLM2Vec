@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from early_exit_probe.batching import collate, collate_for_generation
 from early_exit_probe.data_aokvqa import AOKVQADataset, CHOICE_LETTERS
 from early_exit_probe.data_mmeb_eval import ALL_DATASETS, MMEBClassificationDataset
-from early_exit_probe.inference import load_checkpoint, probe_for_checkpoint
+from early_exit_probe.inference import load_checkpoint, checkpoint_model_id, probe_for_checkpoint
 from early_exit_probe.model import load_backbone, load_processor
 
 AOKVQA = "A-OKVQA"
@@ -190,14 +190,15 @@ def main():
     thresholds = {int(d): (v["threshold"] if isinstance(v, dict) else v) for d, v in thr_raw.items()}
     thresholds = {d: t for d, t in thresholds.items() if t is not None}
 
-    processor = load_processor()
+    model_id = checkpoint_model_id(args.checkpoint)  # the backbone this checkpoint was trained on
+    processor = load_processor(model_id)
     processor.tokenizer.padding_side = "left"
-    backbone = load_backbone(lora=True).cuda().eval()
+    backbone = load_backbone(lora=True, model_id=model_id).cuda().eval()
     probe, DEPTH_TAPS = probe_for_checkpoint(args.checkpoint)
     probe = probe.cuda().eval()
     load_checkpoint(backbone, probe, args.checkpoint)
     model = backbone.merge_and_unload().eval()
-    gen_model = load_backbone(lora=False).cuda().eval() if args.generation else None
+    gen_model = load_backbone(lora=False, model_id=model_id).cuda().eval() if args.generation else None
     if args.profile_every_layer:
         return profile_every_layer(model, probe, gen_model, processor, args)
     assert thresholds or args.profile_every_layer, f"no thresholds at {thr_path}"

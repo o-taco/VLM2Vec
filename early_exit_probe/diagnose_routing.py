@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from early_exit_probe.data_aokvqa import AOKVQADataset
 from early_exit_probe.data_mmeb_eval import ALL_DATASETS, MMEBClassificationDataset
 from early_exit_probe.eval_mmeb import default_batch_size
-from early_exit_probe.inference import load_checkpoint, probe_for_checkpoint, run_batch_all_depths
+from early_exit_probe.inference import checkpoint_model_id, load_checkpoint, probe_for_checkpoint, run_batch_all_depths
 from early_exit_probe.model import DEPTH_TAPS, load_backbone, load_processor
 
 AOKVQA = "A-OKVQA"
@@ -129,9 +129,11 @@ def main():
     todo = [n for n in args.datasets if n not in all_rows]
     if todo:
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        processor = load_processor()
+        model_id = checkpoint_model_id(args.checkpoint)  # the backbone this checkpoint was trained on
+        print(f"[diagnose] backbone {model_id}", flush=True)
+        processor = load_processor(model_id)
         processor.tokenizer.padding_side = "left"
-        backbone = load_backbone(lora=True).to(device).eval()
+        backbone = load_backbone(lora=True, model_id=model_id).to(device).eval()
         probe, depths = probe_for_checkpoint(args.checkpoint)
         probe = probe.to(device)
         load_checkpoint(backbone, probe, args.checkpoint)
