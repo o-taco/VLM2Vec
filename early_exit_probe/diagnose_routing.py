@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import torch
@@ -161,9 +162,14 @@ def main():
         probe = probe.to(device)
         load_checkpoint(backbone, probe, args.checkpoint)
         probe.eval()
+        timing_path = rows_path.with_suffix(".timing.json")  # seconds per set, model loading excluded
+        timing = json.load(open(timing_path)) if timing_path.exists() else {}
         for name in todo:
+            t0 = time.perf_counter()
             all_rows[name] = collect(name, backbone, probe, processor, device, args.limit, args.batch_size, depths)
             torch.save(all_rows, rows_path)  # incremental: a crash keeps finished sets
+            timing[name] = {"seconds": time.perf_counter() - t0, "rows": len(all_rows[name][max(depths)]["pred"])}
+            json.dump(timing, open(timing_path, "w"), indent=2)
 
     if thresholds is None:
         print(f"[diagnose] rows saved to {rows_path}; no thresholds.json, skipping summary", flush=True)

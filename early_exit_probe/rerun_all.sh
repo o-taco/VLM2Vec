@@ -11,6 +11,7 @@
 # Optional: ENV_FILE (file of KEY=VALUE lines to source, e.g. /workspace/.env), PY (python),
 #   RUNS ("model:ablation:seed ..."), OUT_ROOT, LIMIT (eval rows per set), MAX_ROWS (truncate the
 #   training pool), SHA_SPLIT (calibration rows per set), DATASETS (eval sets), REPO_PREFIX (runs).
+#   Smoke-test knobs (smoke_test.sh sets them): MAX_ROWS_MODE, RESUME_EVERY, SMOKE_CRASH_AFTER.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(dirname "$HERE")
@@ -29,6 +30,9 @@ OUT_ROOT=${OUT_ROOT:-early_exit_probe/outputs/reruns}
 LIMIT=${LIMIT:-1000}
 SHA_SPLIT=${SHA_SPLIT:-200}
 MAX_ROWS=${MAX_ROWS:-}
+MAX_ROWS_MODE=${MAX_ROWS_MODE:-first}
+RESUME_EVERY=${RESUME_EVERY:-32}
+SMOKE_CRASH_AFTER=${SMOKE_CRASH_AFTER:-}
 DATASETS=${DATASETS:-}
 REPO_PREFIX=${REPO_PREFIX:-runs}
 DOMAINS="A-OKVQA CUB-200 ScienceQA ImageNet iNaturalist"
@@ -47,7 +51,9 @@ stage() {  # stage RUN NAME CMD...: run CMD once; output appended to RUN's log f
   local log=$OUT_ROOT/$run/logs/$name.log
   [ "$name" = upload ] && log=$STATE/$run/upload.log   # still being written while uploading
   mkdir -p "$(dirname "$log")" "$STATE/$run"
+  local t0=$SECONDS
   "$@" 2>&1 | tee -a "$log"
+  echo $((SECONDS - t0)) >> "$STATE/$run/$name.seconds"   # one line per attempt
   touch "$mark"
 }
 
@@ -55,7 +61,9 @@ run_one() {  # run_one MODEL ABLATION SEED
   local model=$1 abl=$2 seed=$3
   local run=${model}_${abl}_s${seed}
   local dir=$OUT_ROOT/$run
-  local extra=(); [ -n "$MAX_ROWS" ] && extra+=(--max_rows "$MAX_ROWS")
+  local extra=(--resume_every "$RESUME_EVERY")
+  [ -n "$MAX_ROWS" ] && extra+=(--max_rows "$MAX_ROWS" --max_rows_mode "$MAX_ROWS_MODE")
+  [ -n "$SMOKE_CRASH_AFTER" ] && extra+=(--crash_after_updates "$SMOKE_CRASH_AFTER")
   stage "$run" train $PY -m early_exit_probe.train_every_layer --domains $DOMAINS --seed "$seed" \
       --ablation "$abl" --model "$model" --output_dir "$dir" "${extra[@]}"
   local ck

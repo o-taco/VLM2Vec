@@ -62,6 +62,7 @@ ABLATIONS = {
 }
 ANSWER_ONLY = {"no_agreement"}
 RESUME_FILE = "resume_state.pt"
+NOT_COMPARED = {"output_dir", "crash_after_updates"}  # args a resumed run may change
 
 
 def load_source(name: str, split: str):
@@ -89,6 +90,24 @@ def build_pool(domains, seed):
     rng.shuffle(rows)
     digest = hashlib.sha256("\n".join(f"{d}|{r}|{s}|{i}" for d, r, s, i in rows).encode()).hexdigest()
     return rows, datasets, digest
+
+
+def truncate(rows, n, mode="first"):
+    """First n rows of the pool, or ('spread') n rows taken round-robin over (domain, role)
+    groups, each group in pool order, returned in pool order. Smoke tests only."""
+    if mode == "first":
+        return rows[:n]
+    groups = {}
+    for r in rows:
+        groups.setdefault((r[0], r[1]), []).append(r)
+    picked, k = [], 0
+    while len(picked) < min(n, len(rows)):
+        for g in groups.values():
+            if k < len(g) and len(picked) < n:
+                picked.append(g[k])
+        k += 1
+    keep = set(picked)
+    return [r for r in rows if r in keep]
 
 
 def row_loss(backbone, probe, depths, processor, device, example, role):
@@ -120,6 +139,12 @@ def main():
     ap.add_argument("--weight_decay", type=float, default=0.01)
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--max_rows", type=int, default=None, help="truncate the pool (smoke tests)")
+    ap.add_argument("--max_rows_mode", default="first", choices=("first", "spread"),
+                    help="with --max_rows: 'first' N rows of the pool, or 'spread' = round-robin over "
+                         "(domain, role) groups so every domain and role appears (smoke tests)")
+    ap.add_argument("--crash_after_updates", type=int, default=None,
+                    help="TEST ONLY: exit with an error right after the resume state at this update is "
+                         "saved, to check that a rerun resumes")
     ap.add_argument("--ablation", default="none", choices=list(ABLATIONS))
     ap.add_argument("--model", default="2b",
                     help=f"backbone: {' / '.join(MODELS)} or a full Hugging Face id (hidden size and layer "
@@ -142,13 +167,13 @@ def main():
     if args.ablation in ANSWER_ONLY:
         rows = [r for r in rows if r[1] == "answer"]  # filtering keeps the main pool's order
     if args.max_rows:
-        rows = rows[:args.max_rows]
+        rows = truncate(rows, args.max_rows, args.max_rows_mode)
     counts = {f"{d}/{r}": sum(1 for x in rows if x[0] == d and x[1] == r) for d in args.domains for r in ("answer", "agreement")}
     used_digest = hashlib.sha256("\n".join(f"{d}|{r}|{s}|{i}" for d, r, s, i in rows).encode()).hexdigest()
     resume_path = out_dir / RESUME_FILE
     resume = torch.load(resume_path, map_location="cpu", weights_only=False) if resume_path.exists() else None
     if resume is not None:
-        same = {k: v for k, v in vars(args).items() if k != "output_dir"}
+        same = {k: v for k, v in vars(args).items() if k not in NOT_COMPARED}
         if resume["used_rows_sha256"] != used_digest or resume["args"] != same:
             raise SystemExit(f"{resume_path} was written by a run with different rows or arguments; "
                              "delete the output directory to start over")
@@ -184,7 +209,7 @@ def main():
     print(f"[train] trainable: LoRA {sum(p.numel() for p in lora_params):,}  "
           f"heads {sum(p.numel() for p in probe.parameters()):,}", flush=True)
 
-    n_updates, rows_done, elapsed_before, resumed_at = 0, 0, 0.0, []
+    n_updates, rows_done, elapsed_before, resumed_at, peak_before = 0, 0, 0.0, [], 0.0
     if resume is not None:
         set_peft_model_state_dict(backbone, resume["lora"])
         probe.load_state_dict(resume["probe"])
@@ -194,12 +219,14 @@ def main():
         random.setstate(resume["rng_py"])
         n_updates, rows_done = resume["n_updates"], resume["rows_done"]
         elapsed_before, resumed_at = resume["elapsed_s"], resume["resumed_at"] + [resume["n_updates"]]
+        peak_before = resume.get("peak_mem_gb", 0.0)
 
     def save_resume():
         tmp = resume_path.with_suffix(".tmp")
-        torch.save({"used_rows_sha256": used_digest, "args": {k: v for k, v in vars(args).items() if k != "output_dir"},
+        torch.save({"used_rows_sha256": used_digest, "args": {k: v for k, v in vars(args).items() if k not in NOT_COMPARED},
                     "n_updates": n_updates, "rows_done": i, "elapsed_s": elapsed_before + time.perf_counter() - started,
-                    "resumed_at": resumed_at, "lora": get_peft_model_state_dict(backbone), "probe": probe.state_dict(),
+                    "resumed_at": resumed_at, "peak_mem_gb": max(peak_before, torch.cuda.max_memory_allocated() / 1e9),
+                    "lora": get_peft_model_state_dict(backbone), "probe": probe.state_dict(),
                     "optimizer": optimizer.state_dict(), "rng_cpu": torch.get_rng_state(),
                     "rng_cuda": torch.cuda.get_rng_state_all(), "rng_py": random.getstate()}, tmp)
         os.replace(tmp, resume_path)  # atomic: a crash mid-write keeps the previous state
@@ -234,13 +261,16 @@ def main():
                 save(backbone, probe, out_dir / f"checkpoint-{n_updates}", probe_cfg)
             if i < len(rows) and (n_updates % args.resume_every == 0 or n_updates % 256 == 0):
                 save_resume()
+                if args.crash_after_updates == n_updates:
+                    raise SystemExit(f"[train] TEST: simulated crash after update {n_updates}")
     total = elapsed_before + time.perf_counter() - started
-    peak = torch.cuda.max_memory_allocated() / 1e9
+    peak = max(peak_before, torch.cuda.max_memory_allocated() / 1e9)
     print(f"[train] done: {n_updates} updates in {total:.0f}s ({total / len(rows):.2f} s/row), "
-          f"peak GPU memory {peak:.1f} GB (this process)", flush=True)
+          f"peak GPU memory {peak:.1f} GB", flush=True)
     # Written last: its presence means training finished. Names the final checkpoint explicitly.
     json.dump({"final_checkpoint": f"checkpoint-{n_updates}", "n_updates": n_updates, "rows": len(rows),
-               "train_seconds": total, "seconds_per_row": total / len(rows), "peak_mem_gb_last_process": peak,
+               "train_seconds": total, "seconds_per_row": total / len(rows), "peak_mem_gb": peak,
+               "gpu_total_gb": torch.cuda.get_device_properties(0).total_memory / 1e9,
                "resumed_after_updates": resumed_at}, open(out_dir / "train_done.json", "w"), indent=2)
     resume_path.unlink(missing_ok=True)  # optimizer state is large and not needed once finished
 
