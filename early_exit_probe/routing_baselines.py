@@ -218,11 +218,12 @@ def plot(results, max_depth, path):
         for policy, sweep in results["sweeps"].items():
             pts = [(s["summary"][g]["mean_depth"] / max_depth, s["summary"][g]["routed_acc"]) for s in sweep]
             ax.plot(*zip(*pts), color=colors[policy], lw=2, marker="o", ms=3, label=f"{policy} routing")
-        main = results["main"]["summary"][g]
-        ax.scatter([main["mean_depth"] / max_depth], [main["random_matched_acc"]], marker="x", s=60,
-                   color="#3a3a38", zorder=5, label="random, matched depths")
-        ax.scatter([main["mean_depth"] / max_depth], [main["routed_acc"]], marker="*", s=140,
-                   color=colors["agreement"], edgecolor="white", zorder=6, label=f"agreement @ {results['target']}")
+        if "main" in results:  # agreement policy present (absent e.g. for the no_agreement ablation)
+            main = results["main"]["summary"][g]
+            ax.scatter([main["mean_depth"] / max_depth], [main["random_matched_acc"]], marker="x", s=60,
+                       color="#3a3a38", zorder=5, label="random, matched depths")
+            ax.scatter([main["mean_depth"] / max_depth], [main["routed_acc"]], marker="*", s=140,
+                       color=colors["agreement"], edgecolor="white", zorder=6, label=f"agreement @ {results['target']}")
         ax.set_title({"classification": "Classification", "vqa": "VQA", "all": "All tasks"}[g])
         ax.set_xlabel("mean selected depth / full depth")
         ax.grid(alpha=0.25, lw=0.6)
@@ -244,11 +245,16 @@ def main():
     ap.add_argument("--target", type=float, default=0.90)
     ap.add_argument("--sweep", default="0.70:0.995:0.005", help="start:stop:step of calibration targets")
     ap.add_argument("--out", required=True, help="output prefix (.json and .png/.pdf are written)")
+    ap.add_argument("--policies", nargs="+", default=list(POLICY_NAME.values()), choices=list(POLICY_NAME.values()),
+                    help="routing policies to fit; static (fixed-layer) exits are always reported. "
+                         "Use 'margin' alone for checkpoints without a trained agreement head (no_agreement)")
     ap.add_argument("--write_thresholds", default=None,
                     help="write the agreement policy's fitted cutoffs at --target as a thresholds.json "
                          "that latency.py can halt with")
     args = ap.parse_args()
     assert (args.calibration_rows is None) != (args.sha_split is None), "pick one calibration source"
+    assert not (args.write_thresholds and "agreement" not in args.policies), \
+        "--write_thresholds writes the agreement policy's cutoffs; it needs --policies to include agreement"
 
     rows = to_numpy(torch.load(args.rows, weights_only=True))
     names = [n for n in (*CLASSIFICATION, *VQA) if n in rows] + [n for n in rows if n not in CLASSIFICATION + VQA]
@@ -266,15 +272,16 @@ def main():
 
     some = next(iter(evals.values()))
     max_depth = max(some)
-    scores = [s for s in SCORES if s in some[min(some)] and s in cal_pool[min(cal_pool)]]
-    missing = [POLICY_NAME[s] for s in SCORES if s not in scores]
+    wanted = [s for s in SCORES if POLICY_NAME[s] in args.policies]
+    scores = [s for s in wanted if s in some[min(some)] and s in cal_pool[min(cal_pool)]]
+    missing = [POLICY_NAME[s] for s in wanted if s not in scores]
     if missing:
         print(f"[baselines] rows lack fields for {missing} routing; re-dump with answer confidences to add them")
 
     start, stop, step = map(float, args.sweep.split(":"))
     targets = [round(t, 4) for t in np.arange(start, stop + 1e-9, step)]
     results = {"rows": args.rows, "depths": sorted(some), "target": args.target, "datasets": names,
-               "static": static_curve(evals, names), "sweeps": {}}
+               "policies": [POLICY_NAME[s] for s in scores], "static": static_curve(evals, names), "sweeps": {}}
     for s in scores:
         sweep = []
         for t in targets:
@@ -299,20 +306,20 @@ def main():
     plot(results, max_depth, out.with_suffix(".png"))
 
     print(f"depths {results['depths']}, target {args.target}")
-    for g, m in results["main"]["summary"].items():
-        print(f"  [{g}] final {m['final_acc']:.2f}  agreement-routed {m['routed_acc']:.2f}  "
-              f"random-matched {m['random_matched_acc']:.2f}  depth {m['mean_depth']:.2f}  "
-              f"coverage {m['coverage']:.3f}  early-agree "
-              + (f"{m['early_agreement_pooled']:.3f}" if m["early_agreement_pooled"] is not None else "n/a"))
-        st = results["static"][g]
-        below = [p for p in st if p["depth"] <= m["mean_depth"]]
-        if below:
-            p = below[-1]
-            print(f"        static exit @ depth {p['depth']} (<= routed mean depth): {p['acc']:.2f}")
-    tot = {k: sum(b[k] for b in results["main"]["breakdown"].values())
-           for k in next(iter(results["main"]["breakdown"].values()))}
-    print("  early-exit outcomes (all datasets pooled):",
-          {k: v for k, v in tot.items() if k != "net_accuracy_change_points"})
+    for s in scores:
+        key = "main" if s == "agreement_prob" else f"main_{POLICY_NAME[s]}"
+        for g, m in results[key]["summary"].items():
+            print(f"  [{POLICY_NAME[s]}][{g}] final {m['final_acc']:.2f}  routed {m['routed_acc']:.2f}  "
+                  f"random-matched {m['random_matched_acc']:.2f}  depth {m['mean_depth']:.2f}  "
+                  f"coverage {m['coverage']:.3f}  early-agree "
+                  + (f"{m['early_agreement_pooled']:.3f}" if m["early_agreement_pooled"] is not None else "n/a"))
+            below = [p for p in results["static"][g] if p["depth"] <= m["mean_depth"]]
+            if below:
+                print(f"        static exit @ depth {below[-1]['depth']} (<= routed mean depth): {below[-1]['acc']:.2f}")
+        tot = {k: sum(b[k] for b in results[key]["breakdown"].values())
+               for k in next(iter(results[key]["breakdown"].values()))}
+        print(f"  [{POLICY_NAME[s]}] early-exit outcomes (all datasets pooled):",
+              {k: v for k, v in tot.items() if k != "net_accuracy_change_points"})
     print(f"wrote {out.with_suffix('.json')} and {out.with_suffix('.png')}")
 
 

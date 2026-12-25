@@ -21,6 +21,12 @@ $PY -m early_exit_probe.train_every_layer --domains $DOM --seed $SEED --ablation
 CK=$(ls -d $OUT/checkpoint-* | sort -t- -k2 -n | tail -1)
 echo "[repro] final checkpoint $CK"
 $PY -m early_exit_probe.diagnose_routing --checkpoint $CK --limit 1000
+if [ "$ABLATION" = no_agreement ]; then
+  # Untrained agreement head: fixed-layer (always reported) and margin exits only, no thresholds.json.
+  $PY -m early_exit_probe.routing_baselines --rows $CK/routing_diagnosis_rows.pt --sha_split 200 \
+      --policies margin --out $CK/baselines/sha200
+  echo "[repro] ALL DONE (no_agreement: latency needs agreement thresholds, skipped)"; exit 0
+fi
 $PY -m early_exit_probe.routing_baselines --rows $CK/routing_diagnosis_rows.pt --sha_split 200 \
     --write_thresholds $CK/thresholds.json --out $CK/baselines/sha200
 [ "${SKIP_LATENCY:-0}" = 1 ] && { echo "[repro] ALL DONE (latency skipped)"; exit 0; }

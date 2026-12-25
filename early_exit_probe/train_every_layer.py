@@ -52,7 +52,13 @@ ABLATIONS = {
     "no_last": {"probe": "film_hidden", "last_context": False},
     "no_lora": {"probe": "film_hidden"},            # adapters stay at their B=0 init (frozen)
     "selected_depth": {"probe": "film_hidden", "depths": [8, 12, 20, 28]},
+    # Same answer-fit rows in the same order as the main pool, agreement-fit rows dropped, so
+    # there is no agreement loss and the agreement head stays at its random init (do not route
+    # with it). 6,400 rows / 800 updates on the 5-domain pool instead of 8,192 / 1,024; each
+    # answer row still contributes loss/accum exactly once, as in the main run.
+    "no_agreement": {"probe": "film_hidden"},
 }
+ANSWER_ONLY = {"no_agreement"}
 
 
 def load_source(name: str, split: str):
@@ -122,10 +128,13 @@ def main():
     device = "cuda"
 
     rows, datasets, digest = build_pool(args.domains, args.pool_seed)
+    if args.ablation in ANSWER_ONLY:
+        rows = [r for r in rows if r[1] == "answer"]  # filtering keeps the main pool's order
     if args.max_rows:
         rows = rows[:args.max_rows]
     counts = {f"{d}/{r}": sum(1 for x in rows if x[0] == d and x[1] == r) for d in args.domains for r in ("answer", "agreement")}
     json.dump({"pool_sha256": digest, "pool_seed": args.pool_seed, "counts": counts,
+               "used_rows_sha256": hashlib.sha256("\n".join(f"{d}|{r}|{s}|{i}" for d, r, s, i in rows).encode()).hexdigest(),
                "rows": [list(r) for r in rows], "args": vars(args),
                "image_size": os.environ["EARLY_EXIT_IMAGE_SIZE"]}, open(out_dir / "pool_manifest.json", "w"))
     print(f"[train] pool {len(rows)} rows sha256={digest}\n{counts}", flush=True)
@@ -152,6 +161,7 @@ def main():
     optimizer.zero_grad(set_to_none=True)
     n_updates = 0
     for i, (name, role, split, idx) in enumerate(rows, 1):
+        assert not (args.ablation in ANSWER_ONLY and role == "agreement")
         loss = row_loss(backbone, probe, depths, processor, device, datasets[(name, split)][idx], role)
         (loss / args.accum).backward()
         window[role].append(loss.item())
