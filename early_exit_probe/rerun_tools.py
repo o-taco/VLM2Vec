@@ -185,8 +185,9 @@ def run_info(args):
         if f.exists():
             d = json.load(open(f))
             info[name] = {k: v for k, v in d.items() if k != "rows"}  # the row list stays in its own file
-    json.dump(info, open(run_dir / "run_info.json", "w"), indent=2)
-    print(f"[rerun] wrote {run_dir / 'run_info.json'}")
+    out = run_dir / (args.out or "run_info.json")
+    json.dump(info, open(out, "w"), indent=2)
+    print(f"[rerun] wrote {out}")
 
 
 # ---------------------------------------------------------------- upload + verify
@@ -292,6 +293,7 @@ def main():
     p = sub.add_parser("run_info")
     p.add_argument("--run_dir", required=True)
     p.add_argument("--settings", nargs="*", default=[])
+    p.add_argument("--out", default=None, help="file name inside run_dir (default run_info.json)")
     for name in ("upload", "verify"):
         p = sub.add_parser(name)
         p.add_argument("--repo", required=True)

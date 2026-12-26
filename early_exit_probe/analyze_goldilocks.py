@@ -51,7 +51,10 @@ N_DEV = 200
 RESULTS = Path(__file__).resolve().parent / "results"
 OLD_FIGURE_DATA = RESULTS / "figure_data_5d.json"
 OLD_SUMMARY = RESULTS / "repro2b_5d_summary.json"
-OLD_SEEDS = (26091615, 26091616, 26091617)  # "Main (seed 1..3)" in figure_data_5d.json
+OLD_SEEDS = (26091615, 26091616, 26091617)
+TRAIN_CAL_FILE = "train_calibration_rows.pt"   # dump_train_calibration.py
+LATENCY_FILE = "latency_batched.json"           # latency_batched.py
+TRAIN_CAL_TAU = 0.90                            # the paper's agreement target, fixed in advance  # "Main (seed 1..3)" in figure_data_5d.json
 
 
 # ---------------------------------------------------------------- loading
@@ -65,7 +68,8 @@ def download(repo, runs_dir):
     snapshot_download(repo, repo_type="model", local_dir=runs_dir, token=token,
                       allow_patterns=["runs/*/train_done.json", "runs/*/run_info.json", "runs/*/pool_manifest.json",
                                       "runs/*/checkpoint-*/probe_config.json",
-                                      "runs/*/checkpoint-*/routing_diagnosis_rows.pt"])
+                                      "runs/*/checkpoint-*/routing_diagnosis_rows.pt",
+                                      f"runs/*/checkpoint-*/{TRAIN_CAL_FILE}", f"runs/*/checkpoint-*/{LATENCY_FILE}"])
 
 
 def sha256(path):
@@ -74,6 +78,16 @@ def sha256(path):
         for b in iter(lambda: f.read(1 << 24), b""):
             h.update(b)
     return h.hexdigest()
+
+
+def split_dev_test(rows):
+    """The paper's SHA-256 split of each eval set: N_DEV dev rows, the rest test rows."""
+    L = max(rows[EVAL_SETS[0]])
+    dev, test = {}, {}
+    for n in EVAL_SETS:
+        m = sha_split(n, len(rows[n][L]["pred"]), N_DEV)
+        dev[n], test[n] = subset(rows[n], m), subset(rows[n], ~m)
+    return L, dev, test
 
 
 def load_runs(runs_dir):
@@ -87,18 +101,21 @@ def load_runs(runs_dir):
             print(f"[analyze] skipping {d.name}: no predictions file")
             continue
         rows = to_numpy(torch.load(rows_path, weights_only=True))
-        names = [n for n in EVAL_SETS if n in rows]
         missing = [n for n in EVAL_SETS if n not in rows]
         if missing:
             raise SystemExit(f"{d.name} is missing eval sets {missing}")
-        L = max(rows[names[0]])
-        dev, test = {}, {}
-        for n in names:
-            m = sha_split(n, len(rows[n][L]["pred"]), N_DEV)
-            dev[n], test[n] = subset(rows[n], m), subset(rows[n], ~m)
-        runs.append({"name": d.name, "model": model, "ablation": abl, "seed": int(seed), "L": L, "rows": rows,
-                     "dev": dev, "test": test, "names": names, "rows_file": str(rows_path),
-                     "rows_sha256": sha256(rows_path)})
+        L, dev, test = split_dev_test(rows)
+        run = {"name": d.name, "model": model, "ablation": abl, "seed": int(seed), "L": L, "rows": rows,
+               "dev": dev, "test": test, "names": list(EVAL_SETS), "rows_file": str(rows_path),
+               "rows_sha256": sha256(rows_path), "train_cal": None, "latency": None}
+        tc = rows_path.parent / TRAIN_CAL_FILE
+        if tc.exists():
+            run["train_cal"] = to_numpy(torch.load(tc, weights_only=True))
+            run["train_cal_file"], run["train_cal_sha256"] = str(tc), sha256(tc)
+        lat = rows_path.parent / LATENCY_FILE
+        if lat.exists():
+            run["latency"] = json.load(open(lat))
+        runs.append(run)
     if not runs:
         raise SystemExit(f"no runs with predictions under {runs_dir}")
     sizes = {tuple(len(r["test"][n][r["L"]]["pred"]) for n in EVAL_SETS) for r in runs}
@@ -110,29 +127,46 @@ def load_runs(runs_dir):
 # ---------------------------------------------------------------- per-run computations (no bootstrap yet)
 
 def macro_static(per_set, L):
-    return np.array([np.mean([100 * per_set[n][d]["correct"].mean() for n in EVAL_SETS]) for d in range(1, L + 1)])
+    return np.array([np.mean([100 * rows[d]["correct"].mean() for rows in per_set.values()]) for d in range(1, L + 1)])
 
 
-def fit_budgets(run, policy):
-    """For each budget fraction: the dev-fitted cutoffs whose dev mean depth is closest to it."""
-    score = SCORE[policy]
+def has_policy(run, policy):
     if policy == "agreement" and run["ablation"] == "no_agreement":
-        return None  # its agreement head is untrained: the column exists but means nothing
-    if score not in run["dev"][EVAL_SETS[0]][1]:
-        return None
-    pool = concat([run["dev"][n] for n in EVAL_SETS])
-    sweep = []
-    for tau in TAU_GRID:
+        return False  # its agreement head is untrained: the column exists but means nothing
+    return SCORE[policy] in run["dev"][EVAL_SETS[0]][1]
+
+
+def sweep_cutoffs(cal_sets, score, taus=TAU_GRID):
+    """[(tau, mean depth over the calibration sets, cutoffs)] for each calibration target."""
+    pool = concat(list(cal_sets.values()))
+    out = []
+    for tau in taus:
         cut = fit_sequential(pool, score, tau)
-        depth = np.mean([route(run["dev"][n], score, cut)[0].mean() for n in EVAL_SETS])
-        sweep.append((float(tau), float(depth), cut))
+        out.append((float(tau), float(np.mean([route(r, score, cut)[0].mean() for r in cal_sets.values()])), cut))
+    return out
+
+
+def closest(sweep, target):
+    return min(sweep, key=lambda s: (abs(s[1] - target), -s[0]))
+
+
+def fit_budgets(run, policy, cal="dev"):
+    """For each budget fraction: the cutoffs, fitted on the calibration rows, whose mean depth on
+    those rows is closest to it. cal='dev' uses the eval sets' dev rows; cal='train' uses the
+    held-out training-domain rows only and also adds the fixed target TRAIN_CAL_TAU."""
+    score = SCORE[policy]
+    if not has_policy(run, policy):
+        return None
+    cal_sets = run["dev"] if cal == "dev" else run["train_cal"]
+    sweep = sweep_cutoffs(cal_sets, score)
+    picks = {f: (closest(sweep, f * run["L"]), f * run["L"]) for f in FRACTIONS}
+    if cal == "train":
+        picks[f"tau{TRAIN_CAL_TAU:.2f}"] = (sweep_cutoffs(cal_sets, score, [TRAIN_CAL_TAU])[0], None)
     out = {}
-    for f in FRACTIONS:
-        target = f * run["L"]
-        tau, dev_depth, cut = min(sweep, key=lambda s: (abs(s[1] - target), -s[0]))
+    for f, ((tau, dev_depth, cut), target) in picks.items():
         exits = {n: route(run["test"][n], score, cut) for n in EVAL_SETS}
         out[f] = {"tau": tau, "dev_depth": dev_depth, "target_depth": target,
-                  "reachable": abs(dev_depth - target) <= 0.5,
+                  "reachable": target is None or abs(dev_depth - target) <= 0.5,
                   "exit_depth": {n: e for n, (e, _) in exits.items()},
                   "correct": {n: c for n, (_, c) in exits.items()},
                   "cutoffs": {int(k): v for k, v in cut.items()}}
@@ -192,13 +226,21 @@ def fmt(c, signed=True, nd=1):
 
 # ---------------------------------------------------------------- config-level analysis
 
-def analyze_config(runs, boot, tol, label):
+def first_within(curve, tol):
+    L = len(curve)
+    return int(next(d for d in range(1, L + 1) if curve[d - 1] >= curve[L - 1] - tol))
+
+
+def analyze_config(runs, boot, tol, label, cal="dev"):
+    """cal='dev': layer and thresholds chosen on the eval sets' dev rows (main protocol).
+    cal='train': chosen on held-out training-domain rows only (no test-domain data at all)."""
     L = runs[0]["L"]
-    dev_static = np.mean([macro_static(r["dev"], L) for r in runs], axis=0)
-    L_star = int(next(d for d in range(1, L + 1) if dev_static[d - 1] >= dev_static[L - 1] - tol))
-    per_seed_L = [int(next(d for d in range(1, L + 1) if macro_static(r["dev"], L)[d - 1]
-                           >= macro_static(r["dev"], L)[L - 1] - tol)) for r in runs]
-    fits = {r["name"]: {p: fit_budgets(r, p) for p in SCORE} for r in runs}
+    cal_of = (lambda r: r["dev"]) if cal == "dev" else (lambda r: r["train_cal"])
+    dev_static = np.mean([macro_static(cal_of(r), L) for r in runs], axis=0)
+    L_star = first_within(dev_static, tol)
+    per_seed_L = [first_within(macro_static(cal_of(r), L), tol) for r in runs]
+    fits = {r["name"]: {p: fit_budgets(r, p, cal) for p in SCORE} for r in runs}
+    keys = list(next(f for f in fits[runs[0]["name"]].values() if f is not None))
     stats = [run_stats(r, boot, fits[r["name"]]) for r in runs]
     static = np.mean([s["static"] for s in stats], axis=0)           # (L, R+1)
     full = static[L - 1]
@@ -212,10 +254,10 @@ def analyze_config(runs, boot, tol, label):
            "per_set": {n: {"full": float(np.mean([100 * r["test"][n][L]["correct"].mean() for r in runs])),
                            "fixed_L_star": float(np.mean([100 * r["test"][n][L_star]["correct"].mean() for r in runs]))}
                        for n in EVAL_SETS},
-           "budgets": {}}
+           "budgets": {}, "calibration": cal}
     policies = [p for p in SCORE if all(p in s["pol"] for s in stats)]
-    for f in FRACTIONS:
-        b = {"fraction": f, "target_depth": f * L}
+    for f in keys:
+        b = {"fraction": f, "target_depth": f * L if not isinstance(f, str) else None}
         mean = {p: {k: np.mean([s["pol"][p][f][k] for s in stats], axis=0) for k in ("acc", "depth", "fixed", "gain")}
                 for p in policies}
         for p in policies:
@@ -228,7 +270,7 @@ def analyze_config(runs, boot, tol, label):
             b["agreement_minus_margin_gain"] = ci(mean["agreement"]["gain"] - mean["margin"]["gain"])
         out["budgets"][f] = b
     out["_arrays"] = {"static": static, "pol": {p: {f: np.mean([s["pol"][p][f]["gain"] for s in stats], axis=0)
-                                                    for f in FRACTIONS} for p in policies},
+                                                    for f in keys} for p in policies},
                       "per_seed_stats": stats}
     out["policies"] = policies
     return out
@@ -238,19 +280,20 @@ def verdicts(res, tol):
     v = []
     for key, r in res.items():
         L = r["L"]
+        src = "dev" if r["calibration"] == "dev" else "training-domain"
         c = r["fixed_minus_full"]
         ok = c["lo"] > -tol
-        v.append(f"[{r['label']}] Fixed exit at layer {r['L_star']} of {L} (chosen on dev rows; per-seed choices "
+        v.append(f"[{r['label']}] Fixed exit at layer {r['L_star']} of {L} (chosen on {src} rows; per-seed choices "
                  f"{r['L_star_per_seed']}) vs full depth: {fmt(c)} points. "
                  + ("Within the -%.1f-point tolerance: SUPPORTS 'a fixed cut matches the full model'." % tol if ok else
                     "Not shown to be within %.1f points: DOES NOT SUPPORT 'a fixed cut matches the full model'." % tol))
         if r["label"].startswith("2B") and abs(r["L_star"] - 16) > 2:
-            v.append(f"[{r['label']}] The dev-chosen layer ({r['L_star']}) is not 'around 16' (more than 2 layers away).")
+            v.append(f"[{r['label']}] The {src}-chosen layer ({r['L_star']}) is not 'around 16' (more than 2 layers away).")
         if "margin" in r["policies"]:
             ok_b = [f for f, b in r["budgets"].items() if b["margin"]["reachable"]]
             skipped = [f for f in r["budgets"] if f not in ok_b]
             if skipped:
-                v.append(f"[{r['label']}] Margin budgets {skipped} (fractions of depth) could not be matched on dev "
+                v.append(f"[{r['label']}] Margin budgets {skipped} (fractions of depth) could not be matched on {src} "
                          f"rows within 0.5 layers and are left out of the verdicts below.")
             wins = [f for f in ok_b if r["budgets"][f]["margin"]["gain"]["lo"] > 0]
             losses = [f for f in ok_b if r["budgets"][f]["margin"]["gain"]["hi"] < 0]
@@ -421,6 +464,54 @@ def jsonable(x):
     return x
 
 
+def make_extra_tables(res, res_train, runs, out, tol, n_boot):
+    note = (f"Test rows only; 95% paired bootstrap CIs ({n_boot} resamples). Layer and cutoffs chosen on held-out "
+            f"TRAINING-DOMAIN rows ({TRAIN_CAL_FILE}); no eval-set row is used for any choice.")
+    for key, r in res_train.items():
+        rows = [["Fixed layer", "-", f"{r['L_star']} (per seed {', '.join(map(str, r['L_star_per_seed']))})",
+                 f"{r['fixed_L_star']['est']:.1f}", "-", f"{fmt(r['fixed_minus_full'])} vs full"]]
+        order = [f"tau{TRAIN_CAL_TAU:.2f}", *TABLE_FRACTIONS]
+        for f in order:
+            b = r["budgets"][f]
+            for p in r["policies"]:
+                m = b[p]
+                setting = f"target {TRAIN_CAL_TAU:.2f}" if isinstance(f, str) else f"budget {f:.2f} ({b['target_depth']:.1f})"
+                rows.append([setting, p, f"{m['depth']['est']:.1f}", f"{m['acc']['est']:.1f}" + ("" if m["reachable"] else "*"),
+                             f"{m['fixed']['est']:.1f}", fmt(m["gain"])])
+            if "agreement_minus_margin_gain" in b:
+                rows.append([setting, "agreement gain - margin gain", "", "", "", fmt(b["agreement_minus_margin_gain"])])
+        write(out, f"table_train_calibration_{key}", ["Setting", "Rule", "Test mean depth", "Test acc.",
+                                                      "Fixed @ same depth", "Rule - fixed [95% CI]"], rows,
+              note + " Budgets are matched on the training-domain rows, so test depth can differ. "
+                     "* = calibration depth more than 0.5 layers from the budget.")
+    rows = []
+    for run in runs:
+        lat = run["latency"]
+        if not lat:
+            continue
+        key = f"{run['model']}_{run['ablation']}"
+        L_star = res[key]["L_star"] if key in res else None
+        for name, d in lat["per_dataset"].items():
+            for bs, s in d["by_batch_size"].items():
+                if s.get("oom"):
+                    rows.append([run["name"], name, bs, "out of memory", "", "", "", ""])
+                    continue
+                fixed = s["fixed_ms_per_q"]
+                at = lambda depth: float(np.interp(depth, np.arange(1, len(fixed) + 1), fixed))
+                for kk, dy in s["dynamic"].items():
+                    rows.append([run["name"], f"{name} (K={d['n_choices']})", bs, f"{fixed[-1]:.1f}",
+                                 f"{fixed[L_star - 1]:.1f} (layer {L_star})" if L_star else "-",
+                                 f"{kk}: {dy['ms_per_q']:.1f}",
+                                 f"{dy['mean_exit_depth']:.1f} / {dy['mean_halt_depth']:.1f}",
+                                 f"{at(dy['mean_exit_depth']):.1f}"])
+    if rows:
+        write(out, "table_latency", ["Run", "Eval set", "Batch", "Full ms/q", "Fixed (dev layer) ms/q",
+                                     "Dynamic rule: ms/q", "Mean exit / batch-halt depth", "Fixed @ mean exit depth ms/q"],
+              rows, f"Measured GPU time per question ({next(r['latency']['gpu'] for r in runs if r['latency'])}), "
+                    "LoRA merged, CPU preprocessing excluded. A dynamic batch runs until its last question exits. "
+                    "Last column: a fixed exit at the rule's mean exit depth, interpolated between measured layers.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs_dir", required=True, help="folder holding the runs (e.g. a download of the HF repo)")
@@ -464,8 +555,18 @@ def main():
         cross = paired_diff(res["8b_none"], res["2b_none"], boot)
     comparison = [] if args.no_compare else compare_saved(runs)
 
+    res_train = {}
+    for (model, abl), rs in sorted(groups.items()):
+        if all(r["train_cal"] is not None for r in rs):
+            key = f"{model}_{abl}"
+            res_train[key] = analyze_config(rs, boot, args.tolerance, res[key]["label"] + ", training-domain calibration",
+                                            cal="train")
+        elif any(r["train_cal"] is not None for r in rs):
+            print(f"[analyze] {model}_{abl}: only some seeds have {TRAIN_CAL_FILE}; skipping that analysis")
+
     make_tables(res, ablation, cross, comparison, out, args.tolerance, args.n_boot)
-    v = verdicts(res, args.tolerance)
+    make_extra_tables(res, res_train, runs, out, args.tolerance, args.n_boot)
+    v = verdicts(res, args.tolerance) + verdicts(res_train, args.tolerance)
     if comparison:
         bad = [c for c in comparison if c["flag"]]
         v.append(f"[saved summaries] {len(bad)} of {len(comparison)} compared numbers differ by more than the tolerance"
@@ -473,8 +574,11 @@ def main():
     (out / "verdicts.md").write_text("# Verdicts (generated)\n\n" + "\n".join(f"- {x}" for x in v) + "\n")
     json.dump(jsonable({"protocol": {"tolerance": args.tolerance, "n_boot": args.n_boot, "boot_seed": args.boot_seed,
                                      "dev_rows_per_set": N_DEV, "fractions": FRACTIONS, "tau_grid": [TAU_GRID[0], TAU_GRID[-1], 0.002]},
-                        "inputs": [{"run": r["name"], "rows_file": r["rows_file"], "sha256": r["rows_sha256"]} for r in runs],
-                        "results": res, "no_agreement_minus_main": ablation, "8b_minus_2b": cross,
+                        "inputs": [{"run": r["name"], "rows_file": r["rows_file"], "sha256": r["rows_sha256"],
+                                    "train_cal_sha256": r.get("train_cal_sha256")} for r in runs],
+                        "results": res, "results_training_domain_calibration": res_train,
+                        "latency": {r["name"]: r["latency"] for r in runs if r["latency"]},
+                        "no_agreement_minus_main": ablation, "8b_minus_2b": cross,
                         "comparison_to_saved": comparison, "verdicts": v}),
               open(out / "analysis.json", "w"), indent=2)
     print("\n".join(v))
