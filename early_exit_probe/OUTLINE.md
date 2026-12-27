@@ -91,4 +91,8 @@ python early_exit_probe/analyze_goldilocks.py --runs_dir ../goldilocks_results/h
     --repo o-taco/early-exit-reruns --out ../goldilocks_results/analysis_full
 python early_exit_probe/make_goldilocks_figures.py --runs_dir ../goldilocks_results/hub \
     --analysis ../goldilocks_results/analysis_full/analysis.json --out ../goldilocks_results/figures
+python early_exit_probe/make_paper_tables.py \
+    --analysis ../goldilocks_results/analysis_full/analysis.json --out ../goldilocks_results/tables
 ```
+Tables: `table2_calibration.tex` (3.3), `table3_latency.tex` (3.4), `tableA_latency_full.tex` (appendix).
+LaTeX needs `\usepackage{booktabs}`.

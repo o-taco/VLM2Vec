@@ -155,7 +155,7 @@ Quality of the measurement:
 Findings:
 - **The fixed cut gives a real, batch-independent speedup.** Fixed exit at the dev layer vs full depth:
   2B (layer 15): A-OKVQA 38.3 -> 28.0 ms/q at batch 1 (-27%), ImageNet-R 52.2 -> 35.7 (-32%), and -19 to -40% at
-  batch 8/32. 8B (layer 20): A-OKVQA 46.4 -> 34.1 (-27%), ImageNet-R 149.2 -> 90.5 (-39%), 123.1 -> 71.1 at batch 32
+  batch 8/32. 8B (layer 20): A-OKVQA 46.4 -> 34.1 (-26%), ImageNet-R 149.2 -> 90.5 (-39%), 123.1 -> 71.1 at batch 32
   (-42%). Savings are larger with 200 candidates (decoder work dominates) and smaller with 4 (fixed costs such as
   the vision encoder dominate: 2B A-OKVQA is 17 ms/q even at layer 1).
 - **At batch 1 the margin rule is faster still, but at lower accuracy.** 8B ImageNet-R margin@0.4: 51.5 ms/q (vs
