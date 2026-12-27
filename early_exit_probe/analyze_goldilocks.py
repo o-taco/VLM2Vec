@@ -61,10 +61,10 @@ TRAIN_CAL_TAU = 0.90                            # the paper's agreement target, 
 
 def download(repo, runs_dir):
     import os
-    from huggingface_hub import snapshot_download
-    token = os.environ.get("HF_TOKEN")
+    from huggingface_hub import get_token, snapshot_download
+    token = os.environ.get("HF_TOKEN") or get_token()  # env var, else a saved `huggingface-cli login`
     if not token:
-        raise SystemExit("HF_TOKEN is not set")
+        raise SystemExit("no Hugging Face token: set HF_TOKEN or run `huggingface-cli login`")
     snapshot_download(repo, repo_type="model", local_dir=runs_dir, token=token,
                       allow_patterns=["runs/*/train_done.json", "runs/*/run_info.json", "runs/*/pool_manifest.json",
                                       "runs/*/checkpoint-*/probe_config.json",
