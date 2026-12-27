@@ -496,19 +496,24 @@ def make_extra_tables(res, res_train, runs, out, tol, n_boot):
                 if s.get("oom"):
                     rows.append([run["name"], name, bs, "out of memory", "", "", "", ""])
                     continue
-                fixed = s["fixed_ms_per_q"]
+                fixed = s["fixed_ms_per_q"]          # median over passes when the file has repeats
                 at = lambda depth: float(np.interp(depth, np.arange(1, len(fixed) + 1), fixed))
+                sp = s.get("fixed_ms_per_q_spread")
+                rng = lambda x: f" ({x['min']:.1f}-{x['max']:.1f})" if x else ""
                 for kk, dy in s["dynamic"].items():
-                    rows.append([run["name"], f"{name} (K={d['n_choices']})", bs, f"{fixed[-1]:.1f}",
-                                 f"{fixed[L_star - 1]:.1f} (layer {L_star})" if L_star else "-",
-                                 f"{kk}: {dy['ms_per_q']:.1f}",
+                    rows.append([run["name"], f"{name} (K={d['n_choices']})", bs,
+                                 f"{fixed[-1]:.1f}{rng(sp[-1] if sp else None)}",
+                                 f"{fixed[L_star - 1]:.1f}{rng(sp[L_star - 1] if sp else None)} (layer {L_star})"
+                                 if L_star else "-",
+                                 f"{kk}: {dy['ms_per_q']:.1f}{rng(dy.get('ms_per_q_spread'))}",
                                  f"{dy['mean_exit_depth']:.1f} / {dy['mean_halt_depth']:.1f}",
                                  f"{at(dy['mean_exit_depth']):.1f}"])
     if rows:
         write(out, "table_latency", ["Run", "Eval set", "Batch", "Full ms/q", "Fixed (dev layer) ms/q",
                                      "Dynamic rule: ms/q", "Mean exit / batch-halt depth", "Fixed @ mean exit depth ms/q"],
               rows, f"Measured GPU time per question ({next(r['latency']['gpu'] for r in runs if r['latency'])}), "
-                    "LoRA merged, CPU preprocessing excluded. A dynamic batch runs until its last question exits. "
+                    "LoRA merged, CPU preprocessing excluded. With repeats: median over timed passes (min-max in brackets). "
+                    "A dynamic batch runs until its last question exits. "
                     "Last column: a fixed exit at the rule's mean exit depth, interpolated between measured layers.")
 
 
