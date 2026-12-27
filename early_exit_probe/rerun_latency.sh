@@ -8,6 +8,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${HF_REPO:?set HF_REPO}"; : "${HF_TOKEN:?set HF_TOKEN}"
+export EARLY_EXIT_IMAGE_SIZE=336   # must match training (latency_batched.py checks pool_manifest.json)
+export PYTHONUNBUFFERED=1
 PY=${PY:-python}
 REPEATS=${REPEATS:-3}
 LATENCY_RUNS=${LATENCY_RUNS:-"2b_none_s26091615 8b_none_s26091615"}

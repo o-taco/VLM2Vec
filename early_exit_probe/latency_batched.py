@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import statistics
 import subprocess
@@ -36,6 +37,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+os.environ.setdefault("EARLY_EXIT_IMAGE_SIZE", "336")  # as in training; before batching is imported
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from early_exit_probe.analyze_goldilocks import SCORE, closest, split_dev_test, sweep_cutoffs
 from early_exit_probe.batching import collate, extract_depth_concats
@@ -186,6 +188,11 @@ def main():
     args = ap.parse_args()
 
     ckpt = Path(args.checkpoint)
+    manifest = ckpt.parent / "pool_manifest.json"  # timing at another image size would time a different input
+    trained = json.load(open(manifest)).get("image_size") if manifest.exists() else None
+    if trained is not None and os.environ.get("EARLY_EXIT_IMAGE_SIZE") != str(trained):
+        raise SystemExit(f"trained with EARLY_EXIT_IMAGE_SIZE={trained}, but it is "
+                         f"{os.environ.get('EARLY_EXIT_IMAGE_SIZE')!r} here; export the same value")
     L, fits = fit_cutoffs(ckpt / "routing_diagnosis_rows.pt", args.policies, args.fractions)
     model_id = checkpoint_model_id(ckpt)
     processor = load_processor(model_id)
@@ -201,6 +208,7 @@ def main():
 
     res = {"gpu": torch.cuda.get_device_name(), "model_id": model_id, "checkpoint": str(ckpt), "L": L,
            "rows_per_batch_size": args.rows, "torch": torch.__version__,
+           "image_size": os.environ.get("EARLY_EXIT_IMAGE_SIZE"),
            "cutoffs": {f"{p}@{f}": v for (p, f), v in fits.items()}, "per_dataset": {}}
     out_path = ckpt / OUT_FILE
     if out_path.exists() and "repeats" not in json.load(open(out_path)):

@@ -284,6 +284,35 @@ def upload(args):
     verify(args)
 
 
+def fetch(args):
+    """Download a finished run folder from the Hub (e.g. onto a new GPU machine) and verify every file."""
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.hf_api import RepoFile
+    run_dir, prefix = Path(args.run_dir), args.path_in_repo.strip("/")
+    a = api()
+    if not a.repo_info(args.repo, repo_type="model").private:
+        fail(f"{args.repo} is not private")
+    remote = [f.path for f in a.list_repo_tree(args.repo, path_in_repo=prefix, recursive=True) if isinstance(f, RepoFile)]
+    if not remote:
+        fail(f"nothing at {args.repo}/{prefix}")
+    tmp = run_dir.parent / f".fetch_{run_dir.name}"
+    print(f"[rerun] downloading {len(remote)} files from {args.repo}/{prefix} ...", flush=True)
+    snapshot_download(args.repo, repo_type="model", local_dir=tmp, token=token(), allow_patterns=[f"{prefix}/*"])
+    src = tmp / prefix
+    run_dir.mkdir(parents=True, exist_ok=True)
+    for f in sorted(src.rglob("*")):
+        if f.is_file():
+            dst = run_dir / f.relative_to(src)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(dst))
+    shutil.rmtree(tmp, ignore_errors=True)
+    have = {f"{prefix}/{p.relative_to(run_dir).as_posix()}" for p in local_files(run_dir)}
+    missing = [r for r in remote if r not in have and Path(r).name not in EXCLUDE_NAMES]
+    if missing:
+        fail(f"fetched folder is missing {len(missing)} files, e.g. {missing[:5]}")
+    verify(args)  # local files against the Hub: sizes and hashes
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -294,13 +323,13 @@ def main():
     p.add_argument("--run_dir", required=True)
     p.add_argument("--settings", nargs="*", default=[])
     p.add_argument("--out", default=None, help="file name inside run_dir (default run_info.json)")
-    for name in ("upload", "verify"):
+    for name in ("upload", "verify", "fetch"):
         p = sub.add_parser(name)
         p.add_argument("--repo", required=True)
         p.add_argument("--run_dir", required=True)
         p.add_argument("--path_in_repo", required=True)
     args = ap.parse_args()
-    {"preflight": preflight, "run_info": run_info, "upload": upload, "verify": verify}[args.cmd](args)
+    {"preflight": preflight, "run_info": run_info, "upload": upload, "verify": verify, "fetch": fetch}[args.cmd](args)
 
 
 if __name__ == "__main__":
