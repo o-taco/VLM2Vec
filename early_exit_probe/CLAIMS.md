@@ -120,7 +120,39 @@ layers), mostly seeds ...16 and ...17. Full-depth and fixed-layer numbers are al
 only, and do not headline tau = 0.9. Paper 2's 2B numbers (69.35 / 68.36) do not match the repo's saved summary
 (67.6) either; do not reuse them.
 
+## Training-domain calibration (no eval-set row used for any choice)
+
+Source: `goldilocks_results/analysis_full/table_train_calibration_*.md`. Layer and thresholds chosen on 2000
+held-out training-domain rows (A-OKVQA 1156, ScienceQA 432, CUB-200 412), then scored on the same test rows.
+
+- Fixed exit: 2B picks layer 16 (per seed 15, 16, 16): +0.3 [-0.1, +0.8] vs full (matches). 8B picks 21/36:
+  +0.5 [-0.0, +1.0] (matches). no_agreement picks 17: -0.1 [-0.6, +0.4]; lower bound misses the -0.5 tolerance
+  by 0.1, so formally "not shown". The training-domain rows pick a slightly later, safer layer than dev rows.
+- Margin still beats a fixed exit at its realized depth below the plateau (2B: +2.4 to +4.3 at depths 7.4-11.9).
+  Against the hypothesis, 2B at depth 14.5: +0.4 [-0.2, +0.9], not shown (the hypothesis says "below about 15").
+- Realized test depths land below the budgets (2B budget 0.50 gives depth 11.9, not 14.0): thresholds set on
+  training-domain rows exit earlier on the eval sets. Report realized depth, not the budget.
+- The agreement head is much worse here than with dev calibration: agreement gain minus margin gain is -4.0
+  [-4.8, -3.1] at the tau = 0.90 target (2B) and -6.4 / -6.2 at budgets 0.30 / 0.40 (8B). At 8B budget 0.30 it is
+  worse than a fixed exit (-1.4 [-2.3, -0.5]). This is the setting where the old paper's head did worst, and the
+  rerun confirms it. Max-prob behaves like margin.
+
+## Latency (A100 80GB; 2B seed ...15 and 8B; A-OKVQA K=4 and ImageNet-R K=200; batch 1/8/32; 64 rows)
+
+Source: `goldilocks_results/analysis_full/table_latency.md`.
+
+- Correctness: the real early-exit code reproduced the offline predictions and exit layers on 72/72 checks per
+  model (match rate 1.0). No out-of-memory errors.
+- **Batching erases most of the dynamic rule's depth saving** (these are layer counts, not timings, so not
+  noisy): 2B margin@0.4 on A-OKVQA exits at mean layer 9.8, but a batch of 32 runs until layer 22.0. 8B
+  ImageNet-R margin@0.4: mean exit 8.2, batch-32 halt at 29.5 of 36. A fixed exit has no such loss.
+- Clearest timing: 8B ImageNet-R batch 1: full 171 ms/q, fixed layer 20 109 ms/q (-36%); time rises smoothly with
+  depth there.
+- **Timings are noisy; treat with care.** One timed pass per setting, no repeats. 2B at batch 1 is flat at about
+  60 ms/q whatever the depth (overhead-bound, so exiting saves nothing), and some curves are non-monotone (8B
+  ImageNet-R batch 32 jumps 99 -> 147 -> 137 -> 214 ms between layers 19 and 22). The instance had a 125 W GPU
+  power cap, which may cause throttling.
+
 ## Pending
 
-- Training-domain calibration (`train_calibration_rows.pt`) and batched latency (`latency_batched.json`), from
-  `rerun_extras.sh`.
+- Decide whether to rerun latency with repeats (median of several passes) before the instance is destroyed.
