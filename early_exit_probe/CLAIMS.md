@@ -137,22 +137,40 @@ held-out training-domain rows (A-OKVQA 1156, ScienceQA 432, CUB-200 412), then s
   worse than a fixed exit (-1.4 [-2.3, -0.5]). This is the setting where the old paper's head did worst, and the
   rerun confirms it. Max-prob behaves like margin.
 
-## Latency (A100 80GB; 2B seed ...15 and 8B; A-OKVQA K=4 and ImageNet-R K=200; batch 1/8/32; 64 rows)
+## Latency (re-timed 2026-12-27 on an uncapped A100 80GB PCIe, stock 300 W limit)
 
-Source: `goldilocks_results/analysis_full/table_latency.md`.
+Source: `goldilocks_results/analysis_full/table_latency.md` (from `latency_batched.json`, 3 passes, median with
+min-max). 2B seed ...15 and 8B; A-OKVQA (K=4) and ImageNet-R (K=200); batch 1/8/32; 64 questions each.
+LoRA merged, CPU preprocessing excluded, image size 336 as in training.
 
-- Correctness: the real early-exit code reproduced the offline predictions and exit layers on 72/72 checks per
-  model (match rate 1.0). No out-of-memory errors.
-- **Batching erases most of the dynamic rule's depth saving** (these are layer counts, not timings, so not
-  noisy): 2B margin@0.4 on A-OKVQA exits at mean layer 9.8, but a batch of 32 runs until layer 22.0. 8B
-  ImageNet-R margin@0.4: mean exit 8.2, batch-32 halt at 29.5 of 36. A fixed exit has no such loss.
-- Clearest timing: 8B ImageNet-R batch 1: full 171 ms/q, fixed layer 20 109 ms/q (-36%); time rises smoothly with
-  depth there.
-- **Timings are noisy; treat with care.** One timed pass per setting, no repeats. 2B at batch 1 is flat at about
-  60 ms/q whatever the depth (overhead-bound, so exiting saves nothing), and some curves are non-monotone (8B
-  ImageNet-R batch 32 jumps 99 -> 147 -> 137 -> 214 ms between layers 19 and 22). The instance had a 125 W GPU
-  power cap, which may cause throttling.
+Quality of the measurement:
+- Passes agree closely (most medians within ~1-2% of min/max); fixed-exit time rises smoothly with depth.
+- Exit layers identical in every pass; real early-exit code matches the offline replay on every check (1.0).
+- The GPU reached its 300 W limit under load (throttle reason "SW power cap", clocks 1185-1350 of 1410 MHz). This
+  is normal for the PCIe A100 at stock settings; say "A100 80GB PCIe, default power limit".
+- The first pass (`latency_batched_single_pass.json`, kept on the Hub) was on a host capped at 100-125 W and is
+  noisy. Do not use its numbers.
 
-## Pending
+Findings:
+- **The fixed cut gives a real, batch-independent speedup.** Fixed exit at the dev layer vs full depth:
+  2B (layer 15): A-OKVQA 38.3 -> 28.0 ms/q at batch 1 (-27%), ImageNet-R 52.2 -> 35.7 (-32%), and -18 to -41% at
+  batch 8/32. 8B (layer 20): A-OKVQA 46.4 -> 34.1 (-27%), ImageNet-R 149.2 -> 90.5 (-39%), 123.1 -> 71.1 at batch 32
+  (-42%). Savings are larger with 200 candidates (decoder work dominates) and smaller with 4 (fixed costs such as
+  the vision encoder dominate: 2B A-OKVQA is 17 ms/q even at layer 1).
+- **At batch 1 the margin rule is faster still, but at lower accuracy.** 8B ImageNet-R margin@0.4: 51.5 ms/q (vs
+  fixed 90.5), but its macro accuracy at budget 0.40 is 69.2 vs 71.1 for the fixed cut (claims 1-2).
+- **Under batching the margin rule loses its advantage, and can be slower than full depth.** A batch runs until its
+  last question exits: 8B ImageNet-R margin@0.4 mean exit 8.2 but batch-32 halt at 29.5 of 36 -> 106.2 ms/q, slower
+  than the fixed cut (71.1); margin@0.5 at batch 32 is 126.7 ms/q vs full 123.1. 2B A-OKVQA batch 32: margin 7.7-8.5
+  vs fixed 6.6 vs full 8.2.
+- **Per-layer checking has its own cost.** At batch 1, the dynamic rule is 10-30% slower than a fixed exit at its
+  own mean depth (e.g. 2B A-OKVQA margin@0.4: 30.3 vs 24.2 ms/q at depth 9.9): the head runs at every layer and
+  the host waits on each exit decision.
+- **Against claim 3, note honestly:** the agreement head halts batches earlier than margin on ImageNet-R (8B batch
+  32: halt depth 16.0 vs 29.5; 60.2 ms/q vs 106.2), so it is faster under batching there. It is also less accurate
+  (budget 0.40 macro accuracy 67.5 vs margin 69.2 vs fixed cut 71.1), so the fixed cut still gives the best
+  accuracy-latency trade-off at batch size > 1. Claim 3 is about accuracy at matched depth; do not stretch it to
+  "the agreement head is never faster".
 
-- Decide whether to rerun latency with repeats (median of several passes) before the instance is destroyed.
+Paper message from latency: batch 1 -> an adaptive rule can cut more time if some accuracy loss is fine; batch 8+
+-> a fixed cut at ~55% depth is the practical choice (full accuracy, 27-42% less time, no per-layer overhead).
