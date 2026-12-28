@@ -4,9 +4,11 @@ Table 2  Calibration: fixed-cut layer and fixed - full, and agreement gain - mar
          with the layer and thresholds chosen on dev rows vs on held-out training-domain rows.
 Table 3  Latency (main text): ms per question at batch 1 and 32, full depth vs fixed cut vs margin exit.
 Table A  Latency (appendix): every set, batch size, rule and budget, with min-max over passes.
+Table 4  Headroom (with --bounds, exit_bounds.py output): the label-free final-answer oracle's mean depth, each
+         rule's accuracy at that depth, and the mean depth each rule needs to come within 0.5 of full depth.
 
     python early_exit_probe/make_paper_tables.py --analysis ../goldilocks_results/analysis_full/analysis.json \
-        --out ../goldilocks_results/tables
+        --out ../goldilocks_results/tables [--bounds ../goldilocks_results/exit_bounds/exit_bounds.json]
 """
 from __future__ import annotations
 
@@ -167,10 +169,42 @@ def table_latency_appendix(A, out):
           size="scriptsize")
 
 
+def table_headroom(B, out):
+    R = B["results"]
+    rs = [R[k] for k, _ in MODELS]
+    header = ["", "2B (28 layers)", "8B (36 layers)"]
+    fa = lambda r: r["final_answer_oracle"]
+    dep = lambda c: f"{c['est']:.1f} [{c['lo']:.1f}, {c['hi']:.1f}]"
+    rows = [{"md": ["Final-answer oracle: mean depth"] + [dep(fa(r)["depth"]) for r in rs],
+             "tex": ["Final-answer oracle: mean depth"] + [dep(fa(r)["depth"]) for r in rs]},
+            {"tex": "\\midrule"},
+            {"tex": "\\multicolumn{3}{l}{\\emph{Accuracy $-$ full depth, at the oracle's mean depth}} \\\\"}]
+    for name, key in (("Fixed exit", "fixed_minus_full"), ("Margin (free)", "margin_minus_full"),
+                      ("Agreement head (learned)", "agreement_minus_full")):
+        rows.append({"md": [f"At oracle depth: {name}"] + [ci(fa(r)[key]) for r in rs],
+                     "tex": [name] + [tex_ci(fa(r)[key]) for r in rs]})
+    rows += [{"tex": "\\midrule"},
+             {"tex": "\\multicolumn{3}{l}{\\emph{Mean depth to come within 0.5 points of full depth (test curve)}} \\\\"}]
+    for name, key in (("Final-answer oracle", None), ("Margin (free)", "margin"), ("Agreement head (learned)", "agreement"),
+                      ("Fixed exit", "fixed")):
+        vals = [f"{fa(r)['depth']['est']:.1f}" if key is None else r["depth_within_tol"][key] for r in rs]
+        rows.append({"md": [f"Depth to full - 0.5: {name}"] + vals, "tex": [name] + vals})
+    cap = ("Headroom for per-question exits. The final-answer oracle (label-free; it uses the full model's own "
+           "answer, so it is a ceiling, not a method) exits each question at the first layer from which its answer stays the same "
+           "through the last layer; it keeps full-depth accuracy by construction. At the oracle's mean depth, margin and the "
+           "agreement head are interpolated between their budget points, the fixed exit along its layer curve. Test "
+           "rows; 95\\% paired bootstrap CIs. Depths in the lower block are point estimates read off the test curves "
+           "(post hoc); the dev-chosen fixed cut is layer 15 (2B) and 20 (8B).")
+    note = ("Test rows; 95% paired bootstrap CIs. Lower block: point estimates from the test curves (post hoc). "
+            "Post-protocol analysis (exit_bounds.py).")
+    write(out, "table4_headroom", header, rows, cap, "tab:headroom", "lcc", note)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--analysis", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--bounds", default=None, help="exit_bounds.json from exit_bounds.py (adds Table 4)")
     args = ap.parse_args()
     A = json.load(open(args.analysis))
     out = Path(args.out)
@@ -178,6 +212,9 @@ def main():
     notes = table_calibration(A, out)
     table_latency(A, out)
     table_latency_appendix(A, out)
+    if args.bounds:
+        table_headroom(json.load(open(args.bounds)), out)
+        print("[tables] wrote table4_headroom")
     if notes:
         print("[tables] budgets marked † (not matched on calibration rows):", ", ".join(notes))
     print(f"[tables] wrote table2_calibration, table3_latency, tableA_latency_full (.tex, .md) to {out}")

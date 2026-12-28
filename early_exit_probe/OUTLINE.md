@@ -90,9 +90,13 @@ Per-dataset table, full training-domain calibration tables, full latency table, 
 python early_exit_probe/analyze_goldilocks.py --runs_dir ../goldilocks_results/hub --download \
     --repo o-taco/early-exit-reruns --out ../goldilocks_results/analysis_full
 python early_exit_probe/make_goldilocks_figures.py --runs_dir ../goldilocks_results/hub \
-    --analysis ../goldilocks_results/analysis_full/analysis.json --out ../goldilocks_results/figures
+    --analysis ../goldilocks_results/analysis_full/analysis.json --out ../goldilocks_results/figures \
+    --bounds ../goldilocks_results/exit_bounds/exit_bounds.json
+python early_exit_probe/exit_bounds.py --runs_dir ../goldilocks_results/hub --out ../goldilocks_results/exit_bounds
 python early_exit_probe/make_paper_tables.py \
-    --analysis ../goldilocks_results/analysis_full/analysis.json --out ../goldilocks_results/tables
+    --analysis ../goldilocks_results/analysis_full/analysis.json --out ../goldilocks_results/tables \
+    --bounds ../goldilocks_results/exit_bounds/exit_bounds.json
 ```
-Tables: `table2_calibration.tex` (3.3), `table3_latency.tex` (3.4), `tableA_latency_full.tex` (appendix).
+(Run exit_bounds.py before the figure and table scripts that read its output.)
+Tables: `table2_calibration.tex` (3.3), `table3_latency.tex` (3.4), `table4_headroom.tex` (oracle headroom), `tableA_latency_full.tex` (appendix). Fig. 2 now has (c) batch halt depth, plus patience and the oracle in (a, b).
 LaTeX needs `\usepackage{booktabs}`.

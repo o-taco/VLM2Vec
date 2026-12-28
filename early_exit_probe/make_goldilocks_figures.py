@@ -4,9 +4,12 @@ Fig. 1  Test accuracy vs depth (fraction of layers), 2B (3-seed mean) and 8B.
         (a) absolute accuracy; (b) accuracy minus full depth with 95% paired bootstrap bands, the 0.5-point
         tolerance, and the layer chosen on dev rows.
 Fig. 2  Gain over a fixed exit at the same mean depth, margin vs agreement head, 2B and 8B, with 95% CIs.
+        With --bounds (exit_bounds.py output): also the patience rule and the final-answer oracle, and
+        (c) the batch halt depth (largest exit layer in a batch) vs batch size.
 
     python early_exit_probe/make_goldilocks_figures.py --runs_dir ../goldilocks_results/hub \
-        --analysis ../goldilocks_results/analysis_full/analysis.json --out ../goldilocks_results/figures
+        --analysis ../goldilocks_results/analysis_full/analysis.json --out ../goldilocks_results/figures \
+        [--bounds ../goldilocks_results/exit_bounds/exit_bounds.json]
 """
 from __future__ import annotations
 
@@ -23,8 +26,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from early_exit_probe.analyze_goldilocks import EVAL_SETS, Boot, load_runs
 
-# Default validated categorical slots 1-2 (dataviz palette), light surface.
-BLUE, ORANGE = "#257de0", "#f47230"
+# Default validated categorical slots 1-3 (dataviz palette), light surface.
+BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
 CONFIGS = (("2b_none", "2B (3 seeds)", BLUE), ("8b_none", "8B (1 seed)", ORANGE))
 
@@ -81,10 +84,19 @@ def fig1(runs, res, boot, tol, out):
     return check
 
 
-def fig2(res, out):
-    fig, axes = plt.subplots(1, 2, figsize=(5.5, 2.0), sharey=True, gridspec_kw={"wspace": 0.12})
+def fig2(res, out, bounds=None):
+    """(a, b) gain over a fixed exit at the same depth; with bounds (exit_bounds.json) also patience and the
+    final-answer oracle, and (c) batched halt depth."""
+    ncol = 3 if bounds else 2
+    fig = plt.figure(figsize=(5.5, 2.15))
+    if bounds:  # a spacer column keeps panel (c)'s axis clear of panel (b)'s labels
+        gs = fig.add_gridspec(1, 4, width_ratios=[1, 1, 0.42, 0.95], wspace=0.12)
+    else:
+        gs = fig.add_gridspec(1, 2, wspace=0.12)
+    axes = [fig.add_subplot(gs[0])]
+    axes.append(fig.add_subplot(gs[1], sharey=axes[0]))
     dropped, top = {}, 0.0
-    for ax, (key, label, _) in zip(axes, CONFIGS):
+    for ax, (key, label, _), tag in zip(axes, CONFIGS, "ab"):
         r = res[key]
         L = r["L"]
         for pol, name, color, dx in (("margin", "Margin (free)", BLUE, -0.004), ("agreement", "Agreement head (learned)", ORANGE, 0.004)):
@@ -96,16 +108,58 @@ def fig2(res, out):
             top = max(top, float(g[:, 2].max()))
             ax.errorbar(x, g[:, 0], yerr=[g[:, 0] - g[:, 1], g[:, 2] - g[:, 0]], color=color, lw=1.5, ms=4.5,
                         marker="o", mec="white", mew=0.8, capsize=0, elinewidth=1.0, label=name)
+        if bounds:
+            br = bounds[key]
+            pts = sorted((b["patience"]["depth"]["est"] / L, b["patience"]["gain"]) for b in br["budgets"].values())
+            x = np.array([p[0] for p in pts])
+            g = np.array([[p[1]["est"], p[1]["lo"], p[1]["hi"]] for p in pts])
+            ax.errorbar(x, g[:, 0], yerr=[g[:, 0] - g[:, 1], g[:, 2] - g[:, 0]], color=AQUA, lw=1.5, ms=4.5,
+                        marker="s", mec="white", mew=0.8, capsize=0, elinewidth=1.0, label="Patience (PABEE rule, free)")
+            fa = br["final_answer_oracle"]
+            c = fa["fixed_minus_full"]                       # oracle accuracy = full, so its gain = -(fixed - full)
+            oy, olo, ohi = -c["est"], -c["hi"], -c["lo"]
+            top = max(top, ohi)
+            ax.errorbar([fa["depth"]["est"] / L], [oy], yerr=[[oy - olo], [ohi - oy]], color=INK, ms=8, marker="*",
+                        mec="white", mew=0.6, capsize=0, elinewidth=1.0, ls="none", label="Final-answer oracle (ceiling)",
+                        zorder=6)
         ax.axhline(0, color=INK2, lw=0.8)
         ax.axvline(r["L_star"] / L, color=INK2, lw=0.8, ls=":")
-        ax.text(r["L_star"] / L + 0.006, 0.97, f"dev-chosen\nfixed layer {r['L_star']}", transform=ax.get_xaxis_transform(),
-                fontsize=6.5, color=INK2, va="top")
-        ax.set_title(label, fontsize=8, loc="left")
-        ax.set_xlabel("Mean exit depth (fraction of layers)")
+        ax.text(r["L_star"] / L + 0.008, 0.97, f"fixed cut\n(layer {r['L_star']})", transform=ax.get_xaxis_transform(),
+                fontsize=6.5, color=INK2, va="top", ha="left")
+        ax.set_title(f"({tag}) {label}" if bounds else label, fontsize=8, loc="left")
+        if not bounds:
+            ax.set_xlabel("Mean exit depth (fraction of layers)")
+    if bounds:
+        pa, pb = axes[0].get_position(), axes[1].get_position()
+        fig.text((pa.x0 + pb.x1) / 2, pa.y0 - 0.13, "Mean exit depth (fraction of layers)", ha="center", va="top",
+                 fontsize=8, color=INK)
+    plt.setp(axes[1].get_yticklabels(), visible=False)
     axes[0].set_ylabel("Gain over fixed exit\nat same depth (points)")
-    axes[0].set_ylim(-1.8, np.ceil(top + 0.5))
+    axes[0].set_ylim(-2.6 if bounds else -1.8, np.ceil(top + 0.5))
     h, l = axes[0].get_legend_handles_labels()
-    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 0.98), ncol=2)
+    if bounds:
+        c_ax = fig.add_subplot(gs[3])
+        bs = [1, 8, 32]
+        for name, col, mk in (("final-answer oracle", INK, "*"), ("margin @0.40", BLUE, "o"), ("agreement @0.40", ORANGE, "o")):
+            for (key, label, _), ls in zip(CONFIGS, ("-", "--")):
+                L = bounds[key]["L"]
+                y = [bounds[key]["halt_depth"][name][str(b)] / L for b in bs]
+                c_ax.plot(bs, y, color=col, ls=ls, lw=1.3, marker=mk, ms=6 if mk == "*" else 3.5, mec="white", mew=0.5)
+        for (key, label, _), ls in zip(CONFIGS, ("-", "--")):
+            c_ax.axhline(res[key]["L_star"] / res[key]["L"], color=INK2, ls=ls, lw=0.9)
+        c_ax.text(32, res["2b_none"]["L_star"] / res["2b_none"]["L"] - 0.035, "fixed cut", fontsize=6.5, color=INK2,
+                  ha="right", va="top")
+        c_ax.set_xscale("log", base=2)
+        c_ax.set_xticks(bs, [str(b) for b in bs])
+        c_ax.minorticks_off()
+        c_ax.set(xlabel="Batch size", ylim=(0.2, 1.0))
+        c_ax.set_ylabel("Batch halt depth\n(fraction of layers)")
+        c_ax.set_title("(c) Batch waits for its last exit", fontsize=8, loc="left")
+        from matplotlib.lines import Line2D
+        c_ax.legend([Line2D([], [], color=INK2, ls="-"), Line2D([], [], color=INK2, ls="--")], ["2B", "8B"],
+                    loc="lower right", fontsize=6.5, handlelength=1.8)
+    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 0.98), ncol=4 if bounds else 2, columnspacing=1.2,
+               handletextpad=0.4)
     for ext in ("pdf", "png"):
         fig.savefig(out / f"fig2_matched_depth.{ext}", bbox_inches="tight", dpi=300)
     plt.close(fig)
@@ -117,6 +171,7 @@ def main():
     ap.add_argument("--runs_dir", required=True)
     ap.add_argument("--analysis", required=True, help="analysis.json from analyze_goldilocks.py")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--bounds", default=None, help="exit_bounds.json (adds patience, the oracle and panel c to Fig. 2)")
     args = ap.parse_args()
     A = json.load(open(args.analysis))
     res, proto = A["results"], A["protocol"]
@@ -132,7 +187,7 @@ def main():
               f"{ref['est']:+.2f} [{ref['lo']:+.2f}, {ref['hi']:+.2f}] -> {'match' if ok else 'MISMATCH'}")
         if not ok:
             raise SystemExit("figure 1 does not reproduce analysis.json")
-    dropped = fig2(res, out)
+    dropped = fig2(res, out, json.load(open(args.bounds))["results"] if args.bounds else None)
     for (key, pol), fs in dropped.items():
         if fs:
             print(f"[figures] fig2 {key} {pol}: budgets {sorted(fs)} left out (not reachable on dev rows, as in the verdicts)")
