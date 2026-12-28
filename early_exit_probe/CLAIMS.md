@@ -175,3 +175,38 @@ Findings:
 
 Paper message from latency: batch 1 -> an adaptive rule can cut more time if some accuracy loss is fine; batch 8+
 -> a fixed cut at ~55% depth is the practical choice (full accuracy, 19-42% less time, no per-layer overhead).
+
+## Exit-rule headroom: oracle and patience (post-protocol analysis, added 2026-12-27)
+
+Source: `goldilocks_results/exit_bounds/exit_bounds.md` (`exit_bounds.py`; same split, bootstrap and
+depth-matched fixed exit as the main analysis). These analyses were added after the locked protocol, so the
+paper must say so. Definitions are in the script's docstring.
+
+- **Label-aware oracle: too loose to use.** It reaches 81.8 (2B) / 83.9 (8B) by mean depth 3.9 / 4.9: early
+  layers are often right by chance (2-choice sets). 18% / 16% of test questions are wrong at every layer.
+  This was the first definition; it is reported only as one line, and the change is stated in the script.
+- **Final-answer oracle (label-free):** exits each question once its answer equals the full-depth answer at
+  every later layer. It matches full depth at mean depth 9.5 of 28 (2B) and 12.3 of 36 (8B). At that depth:
+  margin -3.9 [-4.6, -3.3] (2B), -4.7 [-5.5, -3.9] (8B); agreement -6.3 / -6.8; fixed exit -7.6 / -10.8.
+  Mean depth to come within 0.5 of full (test curve, point estimate, post hoc): 2B margin 13.0, agreement 17.0,
+  fixed 15; 8B margin 16.2, agreement 19.2, fixed 19.
+  - **Against a strong reading of claim 3:** at batch 1 there is real headroom (an ideal router would need
+    ~9.5 layers, margin ~13). Neither margin nor our learned head captures it. So claim 3 stays scoped:
+    our learned head does not beat margin; it does not show that no learned router could help at batch 1.
+- **Batching removes even the oracle's advantage** (halt depth = largest exit layer in a batch; static
+  batches within one eval set, 50 seeded shuffles):
+
+  | Halt depth | 2B b1 / b8 / b32 | 8B b1 / b8 / b32 |
+  |---|---|---|
+  | Final-answer oracle | 9.5 / 20.2 / 25.7 | 12.3 / 25.3 / 32.6 |
+  | Margin @0.40 | 11.4 / 18.9 / 23.0 | 14.7 / 24.4 / 30.0 |
+  | Agreement @0.40 | 11.1 / 15.9 / 18.1 | 14.4 / 21.9 / 26.6 |
+  | Fixed cut | 15 | 20 |
+
+  At batch 8 and above, even a perfect per-question router halts later than the fixed cut. Caveat: this
+  assumes static batches that run until the last question exits (as in our latency runs). Serving that
+  refills exited slots with new questions would not pay this cost; we did not test that.
+- **Patience (PABEE rule, training-free) is worse than margin at every matched budget**, both models:
+  2B -2.3 / -3.4 / -2.5 / -1.2 at budgets 0.30-0.60, 8B -2.8 / -4.8 / -3.3 / -0.8 (all CIs below 0). It beats
+  the fixed exit only at the shallowest budgets (2B +0.9 at depth 8.2, 8B +2.1 at 11.5). Integer k means
+  some budgets miss the dev target by more than 0.5 layers; each comparison is still depth-matched.
