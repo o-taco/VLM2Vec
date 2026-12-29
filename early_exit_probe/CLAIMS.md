@@ -158,8 +158,10 @@ Findings:
   batch 8/32. 8B (layer 20): A-OKVQA 46.4 -> 34.1 (-26%), ImageNet-R 149.2 -> 90.5 (-39%), 123.1 -> 71.1 at batch 32
   (-42%). Savings are larger with 200 candidates (decoder work dominates) and smaller with 4 (fixed costs such as
   the vision encoder dominate: 2B A-OKVQA is 17 ms/q even at layer 1).
-- **At batch 1 the margin rule is faster still, but at lower accuracy.** 8B ImageNet-R margin@0.4: 51.5 ms/q (vs
-  fixed 90.5), but its macro accuracy at budget 0.40 is 69.2 vs 71.1 for the fixed cut (claims 1-2).
+- **At batch 1 the margin rule is faster than the fixed cut on ImageNet-R but not on A-OKVQA, and less accurate.**
+  margin@0.4 vs fixed cut, ms/q: ImageNet-R 31.2 vs 35.7 (2B), 51.5 vs 90.5 (8B); A-OKVQA 30.3 vs 28.0 (2B),
+  35.8 vs 34.1 (8B). Macro accuracy at budget 0.40 is also lower: 66.2 vs 67.9 (2B), 69.2 vs 71.1 (8B).
+  (Corrected 2026-12-28: this used to say margin was faster at batch 1 in general.)
 - **Under batching the margin rule loses its advantage, and can be slower than full depth.** A batch runs until its
   last question exits: 8B ImageNet-R margin@0.4 mean exit 8.2 but batch-32 halt at 29.5 of 36 -> 106.2 ms/q, slower
   than the fixed cut (71.1); margin@0.5 at batch 32 is 126.7 ms/q vs full 123.1. 2B A-OKVQA batch 32: margin 7.7-8.5
@@ -173,7 +175,8 @@ Findings:
   accuracy-latency trade-off at batch size > 1. Claim 3 is about accuracy at matched depth; do not stretch it to
   "the agreement head is never faster".
 
-Paper message from latency: batch 1 -> an adaptive rule can cut more time if some accuracy loss is fine; batch 8+
+Paper message from latency: batch 1 -> an adaptive rule can cut more time on some workloads (ImageNet-R, not
+A-OKVQA, at margin@0.4) if some accuracy loss is fine; batch 8+
 -> a fixed cut at ~55% depth is the practical choice (full accuracy, 19-42% less time, no per-layer overhead).
 
 ## Exit-rule headroom: oracle and patience (post-protocol analysis, added 2026-12-27)
